@@ -1,0 +1,13 @@
+services:
+  bitlumen:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: bitlumen
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - bitlumen_data:/data
+
+volumes:
+  bitlumen_data:

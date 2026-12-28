@@ -1,0 +1,364 @@
+diff --git a/include/libtorrent/torrent.hpp b/include/libtorrent/torrent.hpp
+index 115bc59..a7e7d93 100644
+--- a/include/libtorrent/torrent.hpp
++++ b/include/libtorrent/torrent.hpp
+@@ -46,6 +46,7 @@ POSSIBILITY OF SUCH DAMAGE.
+ #define TORRENT_TORRENT_HPP_INCLUDE
+ 
+ #include <algorithm>
++#include <functional> // bitlumen: metadata peek (the hook)
+ #include <vector>
+ #include <set>
+ #include <list>
+@@ -1226,6 +1227,19 @@ namespace libtorrent {
+ 		{ return m_connections_initialized; }
+ 		bool valid_metadata() const
+ 		{ return m_torrent_file->is_valid(); }
++
++		// bitlumen: metadata peek (see torrent_handle::set_metadata_peek). The
++		// number of leading ut_metadata pieces this torrent may fetch while it
++		// has no metadata; 0 = no limit.
++		int metadata_peek() const { return m_metadata_peek; }
++		void set_metadata_peek(int pieces) { m_metadata_peek = pieces > 0 ? pieces : 0; }
++		// called by ut_metadata on the network thread for each piece below the
++		// peek it accepted (requested, in range, consistent size), with the
++		// dict's total size and the piece's bytes -- unverified until the whole
++		// dict hashes. It must not call back into the torrent.
++		using metadata_peek_hook_t = std::function<void(int piece, int total_size, span<char const> bytes)>;
++		void set_metadata_peek_hook(metadata_peek_hook_t h) { m_metadata_peek_hook = std::move(h); }
++		metadata_peek_hook_t const& metadata_peek_hook() const { return m_metadata_peek_hook; }
+ 		bool are_files_checked() const
+ 		{ return m_files_checked; }
+ 
+@@ -1523,6 +1537,11 @@ namespace libtorrent {
+ 		// cycle, and not in the constructor. So we need to save if away here
+ 		std::unique_ptr<add_torrent_params> m_add_torrent_params;
+ 
++		// bitlumen: metadata peek -- 0, or how many leading ut_metadata pieces
++		// to fetch before holding (metadata_peek())
++		int m_metadata_peek = 0;
++		metadata_peek_hook_t m_metadata_peek_hook;
++
+ 		// if the torrent is started without metadata, it may
+ 		// still be given a name until the metadata is received
+ 		// once the metadata is received this field will no
+diff --git a/include/libtorrent/torrent_handle.hpp b/include/libtorrent/torrent_handle.hpp
+index 5e0fe55..4f6c128 100644
+--- a/include/libtorrent/torrent_handle.hpp
++++ b/include/libtorrent/torrent_handle.hpp
+@@ -446,6 +446,22 @@ namespace aux {
+ 		// metadata or when the piece is not had.
+ 		void unhave_piece(piece_index_t index) const;
+ 
++		// bitlumen: metadata peek -- while the torrent has no metadata, fetch only
++		// ut_metadata pieces [0, ``pieces``) (16 KiB each) and then hold: no
++		// further metadata requests go out. The info dictionary's keys are
++		// sorted, so its file list comes first and the piece hashes last;
++		// torrent::set_metadata_peek_hook receives the accepted pieces. While
++		// peeking a piece is asked of one peer at a time: another may ask when
++		// that one refuses (dont_have), sends a piece that is rejected,
++		// disconnects, or has not answered in 10 s. 0 (the default) is no
++		// limit: setting it back to 0 releases the hold, and every peer's next
++		// tick (within a second) asks for the rest. A dict of at most
++		// ``pieces`` pieces completes as usual. Set it before the first request
++		// goes out (from a session plugin's new_torrent, or on a torrent added
++		// paused, then resumed), or more pieces may already be asked. Throws
++		// on a handle whose torrent is gone, as every async setter does.
++		void set_metadata_peek(int pieces) const;
++
+ #if TORRENT_ABI_VERSION == 1
+ 		// This sets the bandwidth priority of this torrent. The priority of a
+ 		// torrent determines how much bandwidth its peers are assigned when
+diff --git a/src/torrent_handle.cpp b/src/torrent_handle.cpp
+index 563734b..ee7ad47 100644
+--- a/src/torrent_handle.cpp
++++ b/src/torrent_handle.cpp
+@@ -951,6 +951,12 @@ namespace libtorrent {
+ 		async_call(&torrent::unhave_piece, index);
+ 	}
+ 
++	// bitlumen: metadata peek
++	void torrent_handle::set_metadata_peek(int pieces) const
++	{
++		async_call(&torrent::set_metadata_peek, pieces);
++	}
++
+ 	void torrent_handle::reset_piece_deadline(piece_index_t index) const
+ 	{
+ #ifndef TORRENT_DISABLE_STREAMING
+diff --git a/src/ut_metadata.cpp b/src/ut_metadata.cpp
+index 205b952..d75ca94 100644
+--- a/src/ut_metadata.cpp
++++ b/src/ut_metadata.cpp
+@@ -133,7 +133,7 @@ namespace {
+ 		// returns a piece of the metadata that
+ 		// we should request.
+ 		// returns -1 if we should hold off the request
+-		int metadata_request(bool has_metadata);
++		int metadata_request(bool has_metadata, ut_metadata_peer_plugin& who);
+ 
+ 		void on_piece_pass(piece_index_t) override
+ 		{
+@@ -147,10 +147,38 @@ namespace {
+ 		{
+ 			if (m_torrent.valid_metadata()) return;
+ 			if (size <= 0 || size > 4 * 1024 * 1024) return;
++			// bitlumen: metadata peek -- no buffer for a size a handshake claims:
++			// the claim is remembered and received_metadata allocates the buffer
++			// at the first accepted piece of that size. Once it is allocated
++			// nothing here changes it (the buffer and the piece list stay in step).
++			if (m_torrent.metadata_peek() > 0)
++			{
++				if (!m_metadata.empty()) return;
++				m_peek_claim = size;
++				m_requested_metadata.resize(div_round_up(size, 16 * 1024));
++				return;
++			}
+ 			m_metadata.resize(size);
+ 			m_requested_metadata.resize(div_round_up(size, 16 * 1024));
+ 		}
+ 
++		// bitlumen: metadata peek -- ``who`` asked ``piece`` and was refused or
++		// sent what received_metadata rejected: another peer may ask now.
++		// Only a peek sets a requester, so without one this does nothing.
++		void peek_forget(int const piece, ut_metadata_peer_plugin const& who)
++		{
++			if (piece < 0 || piece >= m_requested_metadata.end_index()) return;
++			auto& mp = m_requested_metadata[piece];
++			if (mp.num_requests == std::numeric_limits<int>::max()) return;
++			if (mp.requester.lock().get() != &who) return;
++			mp.requester.reset();
++			mp.last_request = min_time();
++		}
++
++		// bitlumen: metadata peek -- a rejected piece: forget the request and
++		// keep its sender from asking again for a while
++		void peek_reject(int piece, ut_metadata_peer_plugin& source);
++
+ 		// explicitly disallow assignment, to silence msvc warning
+ 		ut_metadata_plugin& operator=(ut_metadata_plugin const&) = delete;
+ 
+@@ -169,6 +197,8 @@ namespace {
+ 			int num_requests = 0;
+ 			time_point last_request = min_time();
+ 			std::weak_ptr<ut_metadata_peer_plugin> source;
++			// bitlumen: metadata peek -- the peer last asked (set only while peeking)
++			std::weak_ptr<ut_metadata_peer_plugin> requester;
+ 			bool operator<(metadata_piece const& rhs) const
+ 			{ return num_requests < rhs.num_requests; }
+ 		};
+@@ -177,6 +207,15 @@ namespace {
+ 		// block has been requested and who we ended up getting it from
+ 		// std::numeric_limits<int>::max() means we have the piece
+ 		aux::vector<metadata_piece> m_requested_metadata;
++
++		// bitlumen: metadata peek -- the size the last handshake claimed while
++		// peeking, before the buffer was allocated (0: none)
++		int m_peek_claim = 0;
++
++		// bitlumen: metadata peek -- a piece asked of a connected peer that is
++		// ``who``, or asked of another less than 10 s ago, is not asked
++		bool peek_blocked(metadata_piece const& mp, ut_metadata_peer_plugin const& who
++			, time_point now) const;
+ 	};
+ 
+ 
+@@ -391,12 +430,18 @@ namespace {
+ 				break;
+ 				case msg_t::dont_have:
+ 				{
+-					m_request_limit = std::max(aux::time_now() + minutes(1), m_request_limit);
++					// bitlumen: metadata peek -- 15 s while peeking, not a minute: the
++					// limit holds a peer that announced metadata off too (below)
++					m_request_limit = std::max(aux::time_now()
++						+ (m_torrent.metadata_peek() > 0 ? time_duration(seconds(15)) : time_duration(minutes(1)))
++						, m_request_limit);
+ 					auto const i = std::find(m_sent_requests.begin()
+ 						, m_sent_requests.end(), piece);
+ 					// unwanted piece?
+ 					if (i == m_sent_requests.end()) return true;
+ 					m_sent_requests.erase(i);
++					// bitlumen: metadata peek -- another peer may ask
++					m_tp.peek_forget(piece, *this);
+ 				}
+ 				break;
+ 			}
+@@ -431,7 +476,12 @@ namespace {
+ 				&& m_sent_requests.size() < 2
+ 				&& has_metadata())
+ 			{
+-				int const piece = m_tp.metadata_request(m_pc.has_metadata());
++				// bitlumen: metadata peek -- a peer that refused (dont_have) or
++				// sent a rejected piece waits out its limit, even one that
++				// announced metadata: it must not take the piece back each tick
++				if (m_torrent.metadata_peek() > 0 && aux::time_now() <= m_request_limit)
++					return;
++				int const piece = m_tp.metadata_request(m_pc.has_metadata(), *this);
+ 				if (piece == -1) return;
+ 
+ 				m_sent_requests.push_back(piece);
+@@ -485,10 +535,18 @@ namespace {
+ 	// has_metadata is false if the peer making the request has not announced
+ 	// that it has metadata. In this case, it shouldn't prevent other peers
+ 	// from requesting this block by setting a timeout on it.
+-	int ut_metadata_plugin::metadata_request(bool const has_metadata)
++	int ut_metadata_plugin::metadata_request(bool const has_metadata
++		, ut_metadata_peer_plugin& who)
+ 	{
+-		auto i = std::min_element(
+-			m_requested_metadata.begin(), m_requested_metadata.end());
++		// bitlumen: metadata peek -- with a peek of n, only pieces [0, n) are
++		// candidates, and once all of them are had nothing is asked (-1) until
++		// the peek is lifted. Before the size is known piece 0 is asked, as
++		// without a peek. With no peek this is the stock code.
++		int const peek = m_torrent.metadata_peek();
++		auto end = m_requested_metadata.end();
++		if (peek > 0 && peek < int(m_requested_metadata.size()))
++			end = m_requested_metadata.begin() + peek;
++		auto i = std::min_element(m_requested_metadata.begin(), end);
+ 
+ 		if (m_requested_metadata.empty())
+ 		{
+@@ -498,6 +556,27 @@ namespace {
+ 			i = m_requested_metadata.begin();
+ 		}
+ 
++		// bitlumen: metadata peek -- the least-asked piece of [0, peek) not had
++		// and not blocked for ``who`` (peek_blocked: one peer at a time per
++		// piece); none -- every peeked piece is had, or each is being asked
++		// of someone -- holds (-1).
++		if (peek > 0)
++		{
++			time_point const t = aux::time_now();
++			int const n = std::min(peek, int(m_requested_metadata.size()));
++			int best = -1;
++			for (int k = 0; k < n; ++k)
++			{
++				metadata_piece const& mp = m_requested_metadata[k];
++				if (mp.num_requests == std::numeric_limits<int>::max()) continue;
++				if (peek_blocked(mp, who, t)) continue;
++				if (best == -1 || mp.num_requests < m_requested_metadata[best].num_requests)
++					best = k;
++			}
++			if (best == -1) return -1;
++			i = m_requested_metadata.begin() + best;
++		}
++
+ 		int const piece = int(i - m_requested_metadata.begin());
+ 
+ 		// don't request the same block more than once every 3 seconds
+@@ -518,9 +597,42 @@ namespace {
+ 		if (has_metadata)
+ 			m_requested_metadata[piece].last_request = now;
+ 
++		// bitlumen: metadata peek -- a peer that has not announced metadata
++		// holds no one off: an earlier request's time does not either
++		if (peek > 0)
++		{
++			m_requested_metadata[piece].requester = who.weak_from_this();
++			if (!has_metadata)
++				m_requested_metadata[piece].last_request = min_time();
++		}
++
+ 		return piece;
+ 	}
+ 
++	// bitlumen: metadata peek -- the 3 s guard in metadata_request waits for a
++	// piece's first receipt, so every peer and both of a peer's request slots
++	// would ask: N x 16 KiB for one piece. While the peer that asked is
++	// connected it is not asked again, and nobody else asks for 10 s; then
++	// another peer may. A peer that has not announced metadata stamps no
++	// last_request, so it holds no one off.
++	bool ut_metadata_plugin::peek_blocked(metadata_piece const& mp
++		, ut_metadata_peer_plugin const& who, time_point const now) const
++	{
++		if (mp.num_requests == 0) return false;
++		auto const req = mp.requester.lock();
++		if (!req || req->m_pc.is_disconnecting()) return false;
++		if (req.get() == &who) return true;
++		return mp.last_request != min_time() && now - mp.last_request < seconds(10);
++	}
++
++	// bitlumen: metadata peek -- 20 s, not stock's 20-70 s of a hash failure
++	void ut_metadata_plugin::peek_reject(int const piece, ut_metadata_peer_plugin& source)
++	{
++		if (m_torrent.metadata_peek() == 0) return;
++		source.m_request_limit = std::max(aux::time_now() + seconds(20), source.m_request_limit);
++		peek_forget(piece, source);
++	}
++
+ 	bool ut_metadata_plugin::received_metadata(ut_metadata_peer_plugin& source
+ 		, span<char const> buf, int const piece, int const total_size)
+ 	{
+@@ -544,6 +656,22 @@ namespace {
+ 					, "metadata size too big: %d", total_size);
+ #endif
+ // #error post alert
++				peek_reject(piece, source);
++				return false;
++			}
++
++			// bitlumen: metadata peek -- the first piece fixes the buffer: it
++			// must agree with the size a handshake claimed, and stays under
++			// the 4 MiB a handshake may claim
++			if (m_torrent.metadata_peek() > 0
++				&& ((m_peek_claim > 0 && total_size != m_peek_claim)
++					|| total_size > 4 * 1024 * 1024))
++			{
++#ifndef TORRENT_DISABLE_LOGGING
++				source.m_pc.peer_log(peer_log_alert::info, "UT_METADATA"
++					, "total_size: %d INCONSISTENT WITH CLAIM: %d", total_size, m_peek_claim);
++#endif
++				peek_reject(piece, source);
+ 				return false;
+ 			}
+ 
+@@ -557,6 +685,7 @@ namespace {
+ 			source.m_pc.peer_log(peer_log_alert::info, "UT_METADATA"
+ 				, "piece: %d INVALID", piece);
+ #endif
++			peek_reject(piece, source);
+ 			return false;
+ 		}
+ 
+@@ -568,12 +697,14 @@ namespace {
+ 				, total_size, int(metadata().size()));
+ #endif
+ 			// they disagree about the size!
++			peek_reject(piece, source);
+ 			return false;
+ 		}
+ 
+ 		if (piece * 16 * 1024 + buf.size() > metadata().size())
+ 		{
+ 			// this piece is invalid
++			peek_reject(piece, source);
+ 			return false;
+ 		}
+ 
+@@ -582,6 +713,15 @@ namespace {
+ 		m_requested_metadata[piece].num_requests = std::numeric_limits<int>::max();
+ 		m_requested_metadata[piece].source = source.shared_from_this();
+ 
++		// bitlumen: metadata peek -- hand the accepted piece out
++		int const peek = m_torrent.metadata_peek();
++		if (peek > 0)
++		{
++			m_requested_metadata[piece].requester.reset();
++			if (piece < peek && m_torrent.metadata_peek_hook())
++				m_torrent.metadata_peek_hook()(piece, total_size, buf);
++		}
++
+ 		bool have_all = std::all_of(m_requested_metadata.begin(), m_requested_metadata.end()
+ 			, [](metadata_piece const& mp) { return mp.num_requests == std::numeric_limits<int>::max(); });
+ 
+@@ -621,6 +761,9 @@ namespace {
+ 		m_requested_metadata.clear();
+ 		m_requested_metadata.shrink_to_fit();
+ 
++		// bitlumen: metadata peek -- the dict is whole: nothing more to hand out
++		m_torrent.set_metadata_peek_hook({});
++
+ 		return true;
+ 	}
+ 

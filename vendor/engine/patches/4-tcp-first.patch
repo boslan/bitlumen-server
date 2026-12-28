@@ -1,0 +1,139 @@
+diff --git a/include/libtorrent/torrent_peer.hpp b/include/libtorrent/torrent_peer.hpp
+index e06e764..93883f3 100644
+--- a/include/libtorrent/torrent_peer.hpp
++++ b/include/libtorrent/torrent_peer.hpp
+@@ -211,6 +211,8 @@ namespace libtorrent {
+ 		bool supports_utp:1;
+ 		// we have been connected via uTP at least once
+ 		bool confirmed_supports_utp:1;
++		// bitlumen: TCP first — a TCP dial to this peer failed; the next dial is uTP
++		bool utp_next:1;
+ 		bool supports_holepunch:1;
+ 		// this is set to one for web seeds. Web seeds
+ 		// are not stored in the policy m_peers list,
+diff --git a/src/bt_peer_connection.cpp b/src/bt_peer_connection.cpp
+index 567053c..91ab1a3 100644
+--- a/src/bt_peer_connection.cpp
++++ b/src/bt_peer_connection.cpp
+@@ -1655,6 +1655,8 @@ namespace {
+ 				}
+ 				// to make sure we use the uTP protocol
+ 				p->supports_utp = true;
++				// bitlumen: TCP first — connect_to_peer dials uTP on utp_next
++				p->utp_next = true;
+ 				// #error make sure we make this a connection candidate
+ 				// in case it has too many failures for instance
+ 				t->connect_to_peer(p, true);
+diff --git a/src/peer_connection.cpp b/src/peer_connection.cpp
+index 327452e..2a7c682 100644
+--- a/src/peer_connection.cpp
++++ b/src/peer_connection.cpp
+@@ -4200,6 +4200,35 @@ namespace libtorrent {
+ 			m_connecting = false;
+ 		}
+ 
++		// bitlumen: TCP first — whether this uTP dial was the fallback after a
++		// failed TCP dial; the next dial (after min_reconnect_time) is TCP again
++		bool const utp_fallback = is_utp(m_socket) && m_peer_info && m_peer_info->utp_next;
++		if (is_utp(m_socket) && m_peer_info) m_peer_info->utp_next = false;
++
++		// bitlumen: TCP first — a TCP dial that failed (a NATed peer that answers
++		// only over UDP) is dialled again over uTP. The redial comes from the
++		// candidate scan: the peer is left a candidate at once, first in line
++		// (last_connected 0 and a fast reconnect, so no failcount; not
++		// fast_reconnect(), which stops after two and patch 3 spends one).
++		if (!is_utp(m_socket)
++			&& m_peer_info
++			&& m_peer_info->supports_utp
++			&& !m_peer_info->confirmed_supports_utp
++			&& !m_peer_info->web_seed
++#if TORRENT_USE_I2P
++			&& !m_peer_info->is_i2p_addr
++#endif
++			&& m_settings.get_bool(settings_pack::enable_outgoing_utp)
++			&& !m_holepunch_mode)
++		{
++			m_peer_info->supports_utp = false;
++			m_peer_info->utp_next = true;
++			m_peer_info->last_connected = 0;
++			m_fast_reconnect = true;
++			disconnect(e, operation_t::connect, normal);
++			return;
++		}
++
+ 		// a connection attempt using uTP just failed
+ 		// mark this peer as not supporting uTP
+ 		// we'll never try it again (unless we're trying holepunch)
+@@ -4238,8 +4267,11 @@ namespace libtorrent {
+ 			fast_reconnect(true);
+ 
+ #ifndef TORRENT_DISABLE_EXTENSIONS
++		// bitlumen: TCP first — the uTP fallback failing is where stock
++		// libtorrent's TCP failure used to ask for a holepunch
+ 		if ((!is_utp(m_socket)
+-				|| !m_settings.get_bool(settings_pack::enable_outgoing_tcp))
++				|| !m_settings.get_bool(settings_pack::enable_outgoing_tcp)
++				|| utp_fallback)
+ 			&& m_peer_info
+ 			&& m_peer_info->supports_holepunch
+ 			&& !m_holepunch_mode)
+@@ -4251,6 +4283,18 @@ namespace libtorrent {
+ 		}
+ #endif
+ 
++		// bitlumen: TCP first — a failed uTP dial (not a holepunch): the next
++		// dial is TCP with the uTP fallback re-armed, so a peer reached over
++		// uTP once is not kept on it. Every such round costs a failcount.
++		if (is_utp(m_socket)
++			&& m_peer_info
++			&& !m_holepunch_mode
++			&& m_settings.get_bool(settings_pack::enable_outgoing_tcp))
++		{
++			m_peer_info->confirmed_supports_utp = false;
++			m_peer_info->supports_utp = true;
++		}
++
+ 		disconnect(e, operation_t::connect, failure);
+ 	}
+ 
+@@ -6365,6 +6409,13 @@ namespace libtorrent {
+ 			m_peer_info->confirmed_supports_utp = true;
+ 			m_peer_info->supports_utp = false;
+ 		}
++		else if (m_peer_info)
++		{
++			// bitlumen: TCP first — TCP answered: this peer is dialled over TCP
++			// again, not kept on uTP for one lost SYN
++			m_peer_info->confirmed_supports_utp = false;
++			m_peer_info->utp_next = false;
++		}
+ 
+ 		// this means the connection just succeeded
+ 
+diff --git a/src/torrent.cpp b/src/torrent.cpp
+index a790787..268c016 100644
+--- a/src/torrent.cpp
++++ b/src/torrent.cpp
+@@ -7759,7 +7759,9 @@ namespace {
+ 		{
+ 			if (settings().get_bool(settings_pack::enable_outgoing_utp)
+ 				&& (!settings().get_bool(settings_pack::enable_outgoing_tcp)
+-					|| peerinfo->supports_utp
++					// bitlumen: TCP first — uTP only after a TCP dial failed (utp_next)
++					// or once a uTP connection worked; libtorrent dials uTP first
++					|| peerinfo->utp_next
+ 					|| peerinfo->confirmed_supports_utp))
+ 			{
+ 				sm = m_ses.utp_socket_manager();
+diff --git a/src/torrent_peer.cpp b/src/torrent_peer.cpp
+index cf232f4..fb4c3fb 100644
+--- a/src/torrent_peer.cpp
++++ b/src/torrent_peer.cpp
+@@ -187,6 +187,7 @@ namespace libtorrent {
+ 		, banned(false)
+ 		, supports_utp(true) // assume peers support utp
+ 		, confirmed_supports_utp(false)
++		, utp_next(false)
+ 		, supports_holepunch(false)
+ 		, web_seed(false)
+ 		, protocol_v2(false)

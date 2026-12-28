@@ -1,0 +1,241 @@
+# Reproducible Android NDK + Gradle APK builder for BitLumen.
+# Produces /dist/android/{BitLumen-arm64-v8a.apk,BitLumen-armeabi-v7a.apk,BitLumen-universal.apk}
+# and /out/jniLibs/{arm64-v8a,armeabi-v7a}/*.so.
+#
+# Release APKs are signed with the project key, passed as BuildKit secrets
+# (mounted for the Gradle step only: never a layer, ARG or ENV):
+#   bitlumen_android_keystore           the .jks / .keystore file
+#   bitlumen_android_keystore_password  store password
+#   bitlumen_android_key_alias          key alias
+#   bitlumen_android_key_password       key password
+# Run build-android-libs.sh, which passes them from BITLUMEN_ANDROID_KEYSTORE*
+# variables; a missing secret fails the build.
+
+FROM --platform=linux/amd64 debian:bookworm@sha256:268fb24c39bca92d326dd83ea3abebe4a3f7751c804ffef23bb6d857dd343ff8 AS sdk-base
+ARG JOBS=4
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential cmake ninja-build nasm pkg-config git curl unzip xz-utils \
+    ca-certificates openjdk-17-jdk-headless perl make file python3 \
+ && rm -rf /var/lib/apt/lists/*
+
+ENV ANDROID_HOME=/opt/android-sdk \
+    ANDROID_SDK_ROOT=/opt/android-sdk \
+    ANDROID_NDK_HOME=/opt/android-sdk/ndk/27.2.12479018 \
+    RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:/opt/android-sdk/cmdline-tools/latest/bin:/opt/android-sdk/platform-tools:$PATH
+
+RUN mkdir -p /opt/android-sdk/cmdline-tools \
+ && curl -fsSL https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o /tmp/cmdline.zip \
+ && unzip -q /tmp/cmdline.zip -d /opt/android-sdk/cmdline-tools \
+ && mv /opt/android-sdk/cmdline-tools/cmdline-tools /opt/android-sdk/cmdline-tools/latest \
+ && rm -f /tmp/cmdline.zip \
+ && (yes | sdkmanager --licenses >/dev/null 2>&1 || true) \
+ && sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+
+RUN curl -fsSL https://sh.rustup.rs \
+      | sh -s -- -y --default-toolchain 1.100.0 --profile minimal --no-modify-path \
+ && rustup target add aarch64-linux-android armv7-linux-androideabi \
+ && rustc --version && cargo --version
+
+# Header-only Boost 1.86.0 for libtorrent-rasterbar
+RUN curl --http1.1 --retry 5 --retry-delay 3 --retry-all-errors -fsSL https://archives.boost.io/release/1.86.0/source/boost_1_86_0.tar.gz -o /tmp/boost.tar.gz \
+ && mkdir -p /opt/boost \
+ && tar -xzf /tmp/boost.tar.gz -C /opt/boost --strip-components=1 boost_1_86_0/boost \
+ && rm -f /tmp/boost.tar.gz
+
+FROM sdk-base AS deps-build
+ARG JOBS=4
+
+# Static OpenSSL 3 for arm64-v8a and armeabi-v7a
+RUN OPENSSL_VER=3.3.2 \
+ && OPENSSL_SHA=2e8a40b01979afe8be0bbfb3de5dc1c6709fedb46d6c89c10da114ab5fc3d281 \
+ && curl --http1.1 --retry 5 --retry-delay 3 --retry-all-errors -fsSL "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VER}/openssl-${OPENSSL_VER}.tar.gz" -o /tmp/openssl.tar.gz \
+ && printf '%s  %s\n' "$OPENSSL_SHA" /tmp/openssl.tar.gz | sha256sum -c - \
+ && for SPEC in "arm64-v8a:android-arm64" "armeabi-v7a:android-arm"; do \
+      ABI="${SPEC%%:*}"; TARGET="${SPEC##*:}"; \
+      rm -rf /tmp/openssl-src && mkdir -p /tmp/openssl-src; \
+      tar -xzf /tmp/openssl.tar.gz -C /tmp/openssl-src --strip-components=1; \
+      cd /tmp/openssl-src; \
+      ANDROID_NDK_ROOT="$ANDROID_NDK_HOME" \
+      PATH="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH" \
+      sh -c './Configure "$1" -D__ANDROID_API__=24 no-shared no-tests no-module --prefix="$2" && make -j"$3" build_libs && make install_sw' _ "$TARGET" "/opt/android-deps/${ABI}/openssl" "${JOBS}"; \
+    done \
+ && rm -rf /tmp/openssl-src /tmp/openssl.tar.gz
+
+# Patched static libtorrent-rasterbar 2.0.15 for arm64-v8a and armeabi-v7a
+WORKDIR /lt
+COPY vendor/engine/scripts/libtorrent.sh scripts/
+COPY vendor/engine/patches patches
+RUN for ABI in arm64-v8a armeabi-v7a; do \
+      LT_CMAKE_ARGS="-DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake -DANDROID_ABI=${ABI} -DANDROID_PLATFORM=android-24 -DANDROID_STL=c++_static -DBOOST_ROOT=/opt/boost -DBoost_INCLUDE_DIR=/opt/boost -DOPENSSL_ROOT_DIR=/opt/android-deps/${ABI}/openssl -DOPENSSL_INCLUDE_DIR=/opt/android-deps/${ABI}/openssl/include -DOPENSSL_CRYPTO_LIBRARY=/opt/android-deps/${ABI}/openssl/lib/libcrypto.a -DOPENSSL_SSL_LIBRARY=/opt/android-deps/${ABI}/openssl/lib/libssl.a" \
+      JOBS="${JOBS}" \
+      scripts/libtorrent.sh "/tmp/lt-${ABI}" "/opt/android-deps/${ABI}/lt"; \
+      rm -rf "/tmp/lt-${ABI}"; \
+    done
+
+# Minimal audio-only PIE FFmpeg 7.1.1 (libffmpeg.so, libffprobe.so + unversioned libav*.so)
+RUN set -e \
+ && FFMPEG_VER=7.1.1 \
+ && FFMPEG_SHA=733984395e0dbbe5c046abda2dc49a5544e7e0e1e2366bba849222ae9e3a03b1 \
+ && curl --http1.1 --retry 5 --retry-delay 3 --retry-all-errors -fsSL "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VER}.tar.xz" -o /tmp/ffmpeg.tar.xz \
+ && printf '%s  %s\n' "$FFMPEG_SHA" /tmp/ffmpeg.tar.xz | sha256sum -c - \
+ && TCHAIN="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin" \
+ && for ABI in arm64-v8a armeabi-v7a; do \
+      case "$ABI" in \
+        arm64-v8a) FF_ARCH=aarch64; CLANG_TRIPLE=aarch64-linux-android24; EXTRA_FF_FLAGS="" ;; \
+        armeabi-v7a) FF_ARCH=arm; CLANG_TRIPLE=armv7a-linux-androideabi24; EXTRA_FF_FLAGS="--disable-asm" ;; \
+      esac; \
+      rm -rf /tmp/ffmpeg-src && mkdir -p /tmp/ffmpeg-src "/opt/android-deps/${ABI}/ffmpeg"; \
+      tar -xf /tmp/ffmpeg.tar.xz -C /tmp/ffmpeg-src --strip-components=1; \
+      cd /tmp/ffmpeg-src; \
+      PATH="${TCHAIN}:$PATH" ./configure \
+        --prefix="/opt/android-deps/${ABI}/ffmpeg" \
+        --bindir="/opt/android-deps/${ABI}/ffmpeg" \
+        --libdir="/opt/android-deps/${ABI}/ffmpeg" \
+        --shlibdir="/opt/android-deps/${ABI}/ffmpeg" \
+        --enable-cross-compile \
+        --target-os=android \
+        --arch="$FF_ARCH" \
+        --cc="${TCHAIN}/${CLANG_TRIPLE}-clang" \
+        --cxx="${TCHAIN}/${CLANG_TRIPLE}-clang++" \
+        --ar="${TCHAIN}/llvm-ar" \
+        --ranlib="${TCHAIN}/llvm-ranlib" \
+        --nm="${TCHAIN}/llvm-nm" \
+        --strip="${TCHAIN}/llvm-strip" \
+        --enable-pic \
+        --enable-shared \
+        --disable-static \
+        --disable-symver \
+        --extra-cflags="-fPIC" \
+        --extra-ldflags="-Wl,-z,max-page-size=16384" \
+        ${EXTRA_FF_FLAGS} \
+        --disable-everything \
+        --disable-autodetect \
+        --disable-doc \
+        --disable-debug \
+        --enable-small \
+        --enable-network \
+        --enable-zlib \
+        --enable-swresample \
+        --enable-avfilter \
+        --disable-avdevice \
+        --disable-swscale \
+        --disable-postproc \
+        --enable-protocol=file,pipe,http,tcp \
+        --enable-demuxer=matroska,mov,mpegts,mpegps,avi,asf,flv,wav,flac,mp3,ogg,aac,ac3,eac3,dts,truehd,mlp,srt,ass,webvtt \
+        --enable-muxer=hls,mp4,segment,adts,matroska,webvtt,srt \
+        --enable-parser=h264,hevc,av1,vp9,mpegvideo,ac3,dca,mlp,aac,aac_latm,opus,flac,mpegaudio \
+        --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,vp9_superframe_split,aac_adtstoasc,av1_frame_merge,av1_metadata,dts2pts,extract_extradata \
+        --enable-decoder=h264,hevc,vp9,av1,ac3,eac3,dca,truehd,mlp,flac,opus,vorbis,mp2,mp3,mp3float,aac,aac_latm,alac,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f64le,pcm_u8,pcm_mulaw,pcm_alaw,pcm_bluray,pcm_dvd \
+        --enable-encoder=aac,srt,webvtt \
+        --enable-filter=abuffer,abuffersink,anull,aresample,aformat; \
+      sed -i 's/^SLIBNAME_WITH_MAJOR=.*/SLIBNAME_WITH_MAJOR=$(SLIBNAME)/' ffbuild/config.mak; \
+      sed -i 's/^SLIB_INSTALL_NAME=.*/SLIB_INSTALL_NAME=$(SLIBNAME)/' ffbuild/config.mak; \
+      sed -i 's/^SLIB_INSTALL_LINKS=.*/SLIB_INSTALL_LINKS=/' ffbuild/config.mak; \
+      LD_RUN_PATH='$ORIGIN' make -j"${JOBS}"; \
+      make install; \
+      mv "/opt/android-deps/${ABI}/ffmpeg/ffmpeg" "/opt/android-deps/${ABI}/ffmpeg/libffmpeg.so"; \
+      mv "/opt/android-deps/${ABI}/ffmpeg/ffprobe" "/opt/android-deps/${ABI}/ffmpeg/libffprobe.so"; \
+      rm -rf "/opt/android-deps/${ABI}/ffmpeg/pkgconfig" "/opt/android-deps/${ABI}/ffmpeg/include" "/opt/android-deps/${ABI}/ffmpeg/share"; \
+      "${TCHAIN}/llvm-strip" --strip-unneeded "/opt/android-deps/${ABI}/ffmpeg"/*.so; \
+    done \
+ && rm -rf /tmp/ffmpeg-src /tmp/ffmpeg.tar.xz
+
+FROM deps-build AS rust-android
+ARG JOBS=4
+ENV CARGO_BUILD_JOBS=${JOBS} \
+    CARGO_TARGET_DIR=/tmp/target
+
+WORKDIR /repo
+COPY vendor/engine/src vendor/engine/src
+COPY vendor/media vendor/media
+COPY vendor/source-protocol vendor/source-protocol
+COPY Cargo.toml Cargo.lock build.rs ./
+COPY certs certs
+COPY src src
+COPY android android
+
+WORKDIR /repo
+RUN apt-get update && apt-get install -y --no-install-recommends nlohmann-json3-dev \
+ && mkdir -p /opt/nlohmann && cp -r /usr/include/nlohmann /opt/nlohmann/ \
+ && rm -rf /var/lib/apt/lists/*
+RUN ! cargo tree --locked -i aws-lc-rs 2>/dev/null | grep -q aws-lc-rs
+
+RUN TCHAIN="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin" \
+ && SYSROOT_LIB="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib" \
+ && mkdir -p /repo/android/app/src/main/jniLibs/arm64-v8a \
+             /repo/android/app/src/main/jniLibs/armeabi-v7a \
+ && cp /opt/android-deps/arm64-v8a/ffmpeg/*.so /repo/android/app/src/main/jniLibs/arm64-v8a/ \
+ && cp /opt/android-deps/armeabi-v7a/ffmpeg/*.so /repo/android/app/src/main/jniLibs/armeabi-v7a/ \
+ && PATH="${TCHAIN}:$PATH" \
+    BITLUMEN_LT_PREFIX=/opt/android-deps/arm64-v8a/lt \
+    BITLUMEN_OPENSSL_LIB_DIR=/opt/android-deps/arm64-v8a/openssl/lib \
+    BITLUMEN_BOOST_INCLUDE_DIR=/opt/boost \
+    RUSTFLAGS="-L ${SYSROOT_LIB}/aarch64-linux-android/24 -L ${SYSROOT_LIB}/aarch64-linux-android" \
+    CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${TCHAIN}/aarch64-linux-android24-clang" \
+    CC_aarch64_linux_android="${TCHAIN}/aarch64-linux-android24-clang" \
+    CXX_aarch64_linux_android="${TCHAIN}/aarch64-linux-android24-clang++" \
+    CXXFLAGS_aarch64_linux_android="-I/opt/android-deps/arm64-v8a/openssl/include -I/opt/nlohmann" \
+    AR_aarch64_linux_android="${TCHAIN}/llvm-ar" \
+    cargo build --locked --release --lib --target aarch64-linux-android \
+ && "${TCHAIN}/llvm-strip" --strip-unneeded /tmp/target/aarch64-linux-android/release/libbitlumen.so \
+ && cp /tmp/target/aarch64-linux-android/release/libbitlumen.so /repo/android/app/src/main/jniLibs/arm64-v8a/libbitlumen.so
+
+RUN TCHAIN="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin" \
+ && SYSROOT_LIB="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib" \
+ && PATH="${TCHAIN}:$PATH" \
+    BITLUMEN_LT_PREFIX=/opt/android-deps/armeabi-v7a/lt \
+    BITLUMEN_OPENSSL_LIB_DIR=/opt/android-deps/armeabi-v7a/openssl/lib \
+    BITLUMEN_BOOST_INCLUDE_DIR=/opt/boost \
+    RUSTFLAGS="-L ${SYSROOT_LIB}/arm-linux-androideabi/24 -L ${SYSROOT_LIB}/arm-linux-androideabi" \
+    CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="${TCHAIN}/armv7a-linux-androideabi24-clang" \
+    CC_armv7_linux_androideabi="${TCHAIN}/armv7a-linux-androideabi24-clang" \
+    CXX_armv7_linux_androideabi="${TCHAIN}/armv7a-linux-androideabi24-clang++" \
+    CXXFLAGS_armv7_linux_androideabi="-I/opt/android-deps/armeabi-v7a/openssl/include -I/opt/nlohmann" \
+    AR_armv7_linux_androideabi="${TCHAIN}/llvm-ar" \
+    cargo build --locked --release --lib --target armv7-linux-androideabi \
+ && "${TCHAIN}/llvm-strip" --strip-unneeded /tmp/target/armv7-linux-androideabi/release/libbitlumen.so \
+ && cp /tmp/target/armv7-linux-androideabi/release/libbitlumen.so /repo/android/app/src/main/jniLibs/armeabi-v7a/libbitlumen.so \
+ && rm -rf /tmp/target
+
+# ELF / 16KB page-size / unversioned NEEDED verification gate
+RUN READELF="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" \
+ && for ABI in arm64-v8a armeabi-v7a; do \
+      DIR="/repo/android/app/src/main/jniLibs/${ABI}"; \
+      for SO in "${DIR}"/*.so; do \
+        "$READELF" -l "$SO" | grep -E 'LOAD.*0x4000' >/dev/null || { echo "FAIL 16KB LOAD alignment missing on $SO" >&2; "$READELF" -l "$SO" >&2; exit 1; }; \
+        if "$READELF" -d "$SO" | grep -qE '\(NEEDED\).*\.so\.[0-9]'; then \
+          echo "FAIL versioned NEEDED library on $SO" >&2; "$READELF" -d "$SO" >&2; exit 1; \
+        fi; \
+      done; \
+      for TOOL in "${DIR}/libffmpeg.so" "${DIR}/libffprobe.so"; do \
+        "$READELF" -h "$TOOL" | grep -q 'Type:[[:space:]]*DYN' || { echo "FAIL $TOOL is not ET_DYN PIE" >&2; "$READELF" -h "$TOOL" >&2; exit 1; }; \
+      done; \
+      echo "PASS ELF/16KB/SONAME gate for ${ABI}"; \
+    done
+
+WORKDIR /repo/android
+# Digest of the signing keystore + alias (build-android-libs.sh): a new key
+# changes this step's cache key, so cached APKs signed by another key are not reused.
+ARG BITLUMEN_ANDROID_SIGNING_ID
+RUN --mount=type=secret,id=bitlumen_android_keystore,required=true \
+    --mount=type=secret,id=bitlumen_android_keystore_password,required=true \
+    --mount=type=secret,id=bitlumen_android_key_alias,required=true \
+    --mount=type=secret,id=bitlumen_android_key_password,required=true \
+    test -n "$BITLUMEN_ANDROID_SIGNING_ID" \
+ && echo "Signing with key ${BITLUMEN_ANDROID_SIGNING_ID}" \
+ && chmod +x ./gradlew \
+ && BITLUMEN_ANDROID_KEYSTORE=/run/secrets/bitlumen_android_keystore \
+    BITLUMEN_ANDROID_KEYSTORE_PASSWORD="$(cat /run/secrets/bitlumen_android_keystore_password)" \
+    BITLUMEN_ANDROID_KEY_ALIAS="$(cat /run/secrets/bitlumen_android_key_alias)" \
+    BITLUMEN_ANDROID_KEY_PASSWORD="$(cat /run/secrets/bitlumen_android_key_password)" \
+    ./gradlew --no-daemon -Dorg.gradle.jvmargs="-Xmx1280m -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8" -Pkotlin.compiler.execution.strategy=in-process --max-workers=2 assembleRelease testDebugUnitTest \
+ && mkdir -p /dist/android /out/jniLibs \
+ && cp app/build/outputs/apk/release/BitLumen-arm64-v8a.apk /dist/android/ \
+ && cp app/build/outputs/apk/release/BitLumen-armeabi-v7a.apk /dist/android/ \
+ && cp app/build/outputs/apk/release/BitLumen-universal.apk /dist/android/ \
+ && cp -r app/src/main/jniLibs/* /out/jniLibs/ \
+ && rm -rf app/build build .gradle /root/.gradle/caches/build-cache-* \
+ && ls -lh /dist/android/

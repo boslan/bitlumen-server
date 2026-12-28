@@ -1,0 +1,11 @@
+*
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!certs
+!src
+!vendor/engine
+!vendor/media
+!vendor/source-protocol
+**/target
+**/*.test.mjs

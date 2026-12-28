@@ -1,0 +1,23 @@
+diff --git a/src/torrent.cpp b/src/torrent.cpp
+index 268c016..b48665f 100644
+--- a/src/torrent.cpp
++++ b/src/torrent.cpp
+@@ -3915,8 +3915,17 @@ namespace {
+ 			inc_stats_counter(counters::connection_attempt_loops, st.loop_counter);
+ 			if (p == nullptr)
+ 			{
++				// bitlumen: boost kept — no peer to dial now is not a dial. A
++				// candidate that counts in want_peers() but is not dialled
++				// (ourselves, listed by every tracker) made this loop spin the
++				// whole boost away on an early tracker reply, and the peers of
++				// the next ones waited for the session tick (host trace
++				// 2026-10-24: 7 peers known at 138 ms, dialled at 639 ms).
++				// One scan sees at most 300 peers: past that, go on as stock.
+ 				update_want_peers();
+-				continue;
++				if (st.loop_counter < m_peer_list->num_peers()) continue;
++				++m_connect_boost_counter;
++				break;
+ 			}
+ 
+ #ifndef TORRENT_DISABLE_LOGGING

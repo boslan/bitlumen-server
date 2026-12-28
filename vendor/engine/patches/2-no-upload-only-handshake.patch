@@ -1,0 +1,15 @@
+diff --git a/src/bt_peer_connection.cpp b/src/bt_peer_connection.cpp
+index 5a3d497..567053c 100644
+--- a/src/bt_peer_connection.cpp
++++ b/src/bt_peer_connection.cpp
+@@ -2488,6 +2488,10 @@ namespace {
+ #ifndef TORRENT_DISABLE_SUPERSEEDING
+ 			&& !t->super_seeding()
+ #endif
++			// bitlumen: no upload_only handshake — the same guard write_upload_only()
++			// has: a seed drops an upload-only peer, and a streaming engine whose
++			// pieces wait at priority 0 is «finished» between reads.
++			&& m_settings.get_bool(settings_pack::close_redundant_connections)
+ 			)
+ 		{
+ 			handshake["upload_only"] = 1;

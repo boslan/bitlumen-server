@@ -1,0 +1,44 @@
+[package]
+name = "source-protocol"
+version = "0.1.0"
+edition = "2021"
+description = "Open media source protocol v1 wire types, signing, range parsing, OTP, rate limiting, and CORS helpers"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json"] }
+base64 = "0.22"
+hmac = "0.12"
+http = "1"
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unreachable_pub = "warn"
+unused_qualifications = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+undocumented_unsafe_blocks = "deny"
+ptr_as_ptr = "warn"
+unwrap_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+await_holding_lock = "deny"
+string_slice = "warn"
+
+inconsistent_struct_constructor = "warn"
+manual_let_else = "warn"
+implicit_clone = "warn"
+semicolon_if_nothing_returned = "warn"
+needless_pass_by_value = "warn"
+
+too_many_arguments = "warn"
+too_many_lines = "warn"
+fn_params_excessive_bools = "warn"

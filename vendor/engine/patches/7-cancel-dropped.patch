@@ -1,0 +1,84 @@
+diff --git a/include/libtorrent/torrent.hpp b/include/libtorrent/torrent.hpp
+index a232ef0..115bc59 100644
+--- a/include/libtorrent/torrent.hpp
++++ b/include/libtorrent/torrent.hpp
+@@ -675,6 +675,9 @@ namespace libtorrent {
+ 
+ #ifndef TORRENT_DISABLE_STREAMING
+ 		void cancel_non_critical();
++		// bitlumen: cancel dropped. Cancels every peer's requests for a piece
++		// that went to priority 0.
++		void cancel_piece_requests(piece_index_t piece);
+ 		void set_piece_deadline(piece_index_t piece, int t, deadline_flags_t flags);
+ 		void reset_piece_deadline(piece_index_t piece);
+ 		void clear_time_critical();
+diff --git a/src/torrent.cpp b/src/torrent.cpp
+index bbdaa7e..642775d 100644
+--- a/src/torrent.cpp
++++ b/src/torrent.cpp
+@@ -5615,10 +5615,55 @@ namespace {
+ #ifndef TORRENT_DISABLE_STREAMING
+ 			if (priority == dont_download) remove_time_critical_piece(index);
+ #endif // TORRENT_DISABLE_STREAMING
++			// bitlumen: cancel dropped. A piece nobody wants any more stops taking
++			// the peers' queues: without this its requests stay out, and a
++			// peer serves up to request_queue_time of a closed reader's window
++			// before a new reader's piece after a seek. (remove_time_critical_piece
++			// sets a piece that had a deadline to low_priority: still wanted.)
++			if (priority == dont_download && m_picker->piece_priority(index) == dont_download)
++			{
++				piece_picker::downloading_piece pi;
++				if (m_picker->is_downloading(index)) m_picker->piece_info(index, pi);
++				if (pi.finished + pi.writing > 0)
++				{
++					// A piece with blocks in finishes at the lowest priority
++					// instead: at 0 its other blocks would never be asked for,
++					// and the engine's memory store frees only verified pieces.
++					bool const was_done = is_finished();
++					m_picker->set_piece_priority(index, low_priority);
++					update_peer_interest(was_done);
++				}
++				else cancel_piece_requests(index);
++			}
+ 		}
+ 
+ 	}
+ 
++	void torrent::cancel_piece_requests(piece_index_t const piece)
++	{
++		if (!has_picker() || !m_picker->is_downloading(piece)) return;
++		std::vector<piece_block> mine;
++		for (auto p : m_connections)
++		{
++			TORRENT_INCREMENT(m_iterating_connections);
++			// the block on the wire is left, as cancel_all_requests does: a
++			// cancel of it fakes a reject on a peer without the fast extension,
++			// and the bytes that follow leave its outstanding count a block high
++			piece_block_progress const rb = p->downloading_piece_progress();
++			mine.clear();
++			for (auto const& k : p->download_queue())
++			{
++				if (k.block.piece_index != piece || k.not_wanted || k.timed_out) continue;
++				if (rb.piece_index == piece && rb.block_index == k.block.block_index) continue;
++				mine.push_back(k.block);
++			}
++			for (auto const& k : p->request_queue())
++				if (k.block.piece_index == piece) mine.push_back(k.block);
++			// collected first: cancel_request erases from the queues
++			for (auto const& b : mine) p->cancel_request(b, true);
++		}
++	}
++
+ 	download_priority_t torrent::piece_priority(piece_index_t const index) const
+ 	{
+ //		INVARIANT_CHECK;
+@@ -11275,7 +11320,8 @@ namespace {
+ 		std::vector<pending_block> const& rq = c.request_queue();
+ 		auto const queued_here = [&](piece_index_t const piece) {
+ 			int n = 0;
+-			for (auto const& b : dq) if (b.block.piece_index == piece) ++n;
++			for (auto const& b : dq)
++				if (b.block.piece_index == piece && !b.not_wanted && !b.timed_out) ++n;
+ 			for (auto const& b : rq) if (b.block.piece_index == piece) ++n;
+ 			return n;
+ 		};

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">bitlumen</string>
+    <string name="channel_name">bitlumen Engine</string>
+    <string name="status_running">Running on :%1$d</string>
+    <string name="status_stopped">Stopped</string>
+    <string name="action_start">Start Server</string>
+    <string name="action_stop">Stop Server</string>
+    <string name="action_open_web">Open Web Panel</string>
+    <string name="toggle_autostart">Start automatically with TV</string>
+    <string name="no_browser">Open the URL above on your phone or PC</string>
+</resources>

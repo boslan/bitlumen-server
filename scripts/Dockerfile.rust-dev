@@ -1,0 +1,52 @@
+# Rust + C++20 engine_core development/test image for BitLumen.
+#
+# The toolchain test (src/bitlumen-rust.toolchain.test.mjs) tags this image by
+# a hash of its inputs (this file, its .dockerignore, engine's libtorrent.sh
+# and patches), so a change to any of them builds a new image.
+#
+# Clippy also runs for x86_64-pc-windows-gnu and aarch64-linux-android to lint
+# cfg(windows) / cfg(target_os = "android") Rust. Clippy never links, so those
+# targets need only their Rust std; build.rs's C++ (engine_core, ring) gets
+# bitlumen-cc-stub, which writes empty objects. The real C++ for those targets
+# is compiled only by Dockerfile.windows / Dockerfile.android.
+#
+# Build from repository root:
+#   docker build --build-arg LT_BASE=<libtorrent-base-image> \
+#     -f scripts/Dockerfile.rust-dev -t bitlumen-rust-dev .
+ARG LT_BASE=lt-base
+
+# Base image and Rust are pinned so that every input of the image is in this
+# file (and so in its tag hash). Bump both here, deliberately.
+FROM debian:trixie-slim@sha256:a29215f6a35e51e22adffa17f89e9d2ef06214e64a2bad10d765c46aea49f11f AS lt-base
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      g++ cmake make git ca-certificates pkg-config \
+      libboost-dev libssl-dev nlohmann-json3-dev \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /lt
+COPY vendor/engine/scripts/libtorrent.sh scripts/
+COPY vendor/engine/patches patches
+# Two jobs: four ran out of memory in a 4 GiB Docker Desktop VM.
+ARG JOBS=2
+RUN JOBS="$JOBS" scripts/libtorrent.sh /tmp/libtorrent /opt/lt && rm -rf /tmp/libtorrent
+
+FROM ${LT_BASE}
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      curl ca-certificates pkg-config xz-utils ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:$PATH \
+    CARGO_BUILD_JOBS=2
+
+RUN curl -fsSL https://sh.rustup.rs \
+      | sh -s -- -y --default-toolchain 1.100.0 --profile minimal -c rustfmt -c clippy --no-modify-path \
+    && rustup target add x86_64-pc-windows-gnu aarch64-linux-android \
+    && rustc --version && cargo --version && cargo fmt --version && cargo clippy --version
+
+# Stand-in C/C++ compiler for clippy on the Windows/Android targets: an empty
+# object for every -o, nothing on stdout. Never used for a build that links.
+RUN printf '%s\n' '#!/bin/sh' \
+      'while [ "$#" -gt 0 ]; do [ "$1" = -o ] && { : >"$2"; shift; }; shift; done' \
+      'exit 0' >/usr/local/bin/bitlumen-cc-stub \
+    && chmod 755 /usr/local/bin/bitlumen-cc-stub

@@ -1,0 +1,107 @@
+[package]
+name = "bitlumen"
+version = "0.2.0"
+edition = "2021"
+description = "Standalone Source Protocol v1.2 media server powered by libtorrent and rustls"
+
+[lib]
+name = "bitlumen"
+path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "bitlumen"
+path = "src/main.rs"
+
+[dependencies]
+platform-media = { path = "vendor/media" }
+source-protocol = { path = "vendor/source-protocol" }
+axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "multipart", "tokio"] }
+base64 = "0.22"
+bytes = "1"
+futures-core = "0.3"
+hex = "0.4"
+hmac = "0.12"
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
+percent-encoding = "2"
+quick-xml = "0.37"
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider", "json", "stream"] }
+ring = "0.17"
+rusqlite = { version = "0.32", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+rustls-pemfile = "2"
+rustls-pki-types = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "signal", "sync", "fs", "process"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+tokio-util = { version = "0.7", features = ["io"] }
+tower = { version = "0.5", features = ["util"] }
+url = "2"
+x509-parser = "0.16"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_SystemInformation",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+    "Win32_System_Registry",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_Graphics_Gdi",
+] }
+
+[build-dependencies]
+cc = "1"
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unreachable_pub = "warn"
+unused_qualifications = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+# Safety & panic-free network paths (deny in Wave 4)
+undocumented_unsafe_blocks = "deny"
+ptr_as_ptr = "warn"
+unwrap_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+await_holding_lock = "deny"
+string_slice = "warn"
+
+# Readability & clean code
+inconsistent_struct_constructor = "warn"
+manual_let_else = "warn"
+implicit_clone = "warn"
+semicolon_if_nothing_returned = "warn"
+needless_pass_by_value = "warn"
+
+# Structural thresholds (configured in clippy.toml)
+too_many_arguments = "warn"
+too_many_lines = "warn"
+fn_params_excessive_bools = "warn"

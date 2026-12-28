@@ -1,0 +1,38 @@
+diff --git a/src/torrent.cpp b/src/torrent.cpp
+index 642775d..1e2a581 100644
+--- a/src/torrent.cpp
++++ b/src/torrent.cpp
+@@ -1197,6 +1197,13 @@ aux::vector<download_priority_t, piece_index_t> file_to_piece_prio(
+ 		auto const file_slices = torrent_file().map_block(piece, 0, 0);
+ 		file_index_t const file = file_slices.empty() ? torrent_status::error_file_none : file_slices[0].file_index;
+ 		set_error(errors::torrent_inconsistent_hashes, file);
++#ifndef TORRENT_DISABLE_STREAMING
++		// bitlumen: inconsistent hashes. The deadlines go with the picker:
++		// set_piece_deadline takes a piece already in the list to mean a
++		// picker exists, and the reader's next deadline on it read the
++		// dropped one -- a segfault of the whole session.
++		clear_time_critical();
++#endif // TORRENT_DISABLE_STREAMING
+ 		// if this is a hybrid torrent, we may have marked some more pieces
+ 		// as "have" but not yet validated them against the v2 hashes. At
+ 		// this point, just assume we have no pieces
+@@ -4252,6 +4259,9 @@ namespace {
+ 
+ 		if (m_abort) return;
+ 		if (m_deleted) return;
++		// bitlumen: inconsistent hashes. A hash result queued behind the one
++		// that stopped the torrent finds no picker: nothing left to record.
++		if (!has_picker()) return;
+ 
+ 		m_picker->completed_hash_job(piece);
+ 
+@@ -5417,6 +5427,9 @@ namespace {
+ 				std::iter_swap(i, std::prev(i));
+ 				--i;
+ 			}
++			// bitlumen: inconsistent hashes. A listed piece does not prove a
++			// picker: make sure, as the new-piece path below does.
++			need_picker();
+ 			// just in case this piece had priority 0
+ 			download_priority_t const prev_prio = m_picker->piece_priority(piece);
+ 			bool const was_finished = is_finished();

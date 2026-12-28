@@ -1,0 +1,175 @@
+openapi: 3.1.0
+info:
+  title: Source Protocol Async Jobs Extension
+  version: 1.2.0
+  description: >
+    Optional asynchronous preparation, long-poll progress, and cancellation
+    endpoints for on-demand media servers.
+servers:
+  - url: "{address}/api/v1"
+    variables:
+      address:
+        default: http://192.168.1.5:8090
+        description: Base origin of the media server.
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  schemas:
+    JobStats:
+      type: object
+      properties:
+        downloadBps:
+          type: number
+        uploadBps:
+          type: number
+        peers:
+          type: integer
+        seeders:
+          type: integer
+        readyBytes:
+          type: integer
+        totalBytes:
+          type: integer
+        etaSec:
+          type: number
+    Job:
+      type: object
+      properties:
+        id:
+          type: string
+        phase:
+          type: string
+          enum: [queued, searching, fetching, packaging, done, failed]
+        step:
+          type: string
+        progress:
+          type: number
+          minimum: 0
+          maximum: 1
+        stats:
+          $ref: "#/components/schemas/JobStats"
+        reason:
+          type: string
+        until:
+          type: string
+          format: date
+        digital:
+          type: boolean
+        error:
+          type: string
+    ProgressResponse:
+      type: object
+      required: [playable, token]
+      properties:
+        job:
+          anyOf:
+            - $ref: "#/components/schemas/Job"
+            - type: "null"
+        playable:
+          type: boolean
+        token:
+          type: string
+paths:
+  /request:
+    post:
+      summary: Start or attach to an on-demand preparation job
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                tmdb_id:
+                  type: integer
+                  minimum: 1
+                type:
+                  type: string
+                  enum: [movie, tv]
+                season:
+                  type: integer
+                  minimum: 1
+                episode:
+                  type: integer
+                  minimum: 1
+                source_id:
+                  type: string
+      responses:
+        "200":
+          description: Job accepted or already running
+        "202":
+          description: Job queued
+        "400":
+          description: Invalid request
+        "401":
+          description: Invalid or revoked token
+  /progress:
+    get:
+      summary: Long-poll preparation progress
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: tmdb_id
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+        - name: season
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+        - name: episode
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+        - name: source_id
+          in: query
+          schema:
+            type: string
+        - name: wait
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 25
+        - name: seen
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Current job state
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProgressResponse"
+        "304":
+          description: Unchanged since ETag
+        "401":
+          description: Invalid or revoked token
+  /request/{job_id}:
+    delete:
+      summary: Cancel a caller's preparation request handle
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: job_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Cancelled
+        "204":
+          description: Cancelled
+        "401":
+          description: Invalid or revoked token
+        "404":
+          description: Unknown or settled job

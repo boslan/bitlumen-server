@@ -1,0 +1,129 @@
+diff --git a/include/libtorrent/torrent.hpp b/include/libtorrent/torrent.hpp
+index e94e6e0..4c17d5a 100644
+--- a/include/libtorrent/torrent.hpp
++++ b/include/libtorrent/torrent.hpp
+@@ -667,6 +667,9 @@ namespace libtorrent {
+ 		download_priority_t file_priority(file_index_t index) const;
+ 
+ 		void on_file_priority(storage_error const& err, aux::vector<download_priority_t, file_index_t> prios);
++		// bitlumen: unhave_piece (see torrent_handle::unhave_piece)
++		void unhave_piece(piece_index_t index);
++
+ 		void prioritize_files(aux::vector<download_priority_t, file_index_t> files);
+ 		void file_priorities(aux::vector<download_priority_t, file_index_t>*) const;
+ 
+diff --git a/include/libtorrent/torrent_handle.hpp b/include/libtorrent/torrent_handle.hpp
+index 8221ed7..5e0fe55 100644
+--- a/include/libtorrent/torrent_handle.hpp
++++ b/include/libtorrent/torrent_handle.hpp
+@@ -439,6 +439,13 @@ namespace aux {
+ 		void reset_piece_deadline(piece_index_t index) const;
+ 		void clear_piece_deadlines() const;
+ 
++		// bitlumen: unhave_piece -- forgets that the torrent has piece ``index``
++		// (its bytes were evicted from a memory store). The piece is marked
++		// missing in the picker, peers that support lt_donthave are told, and
++		// a later priority raise fetches it again. Does nothing without
++		// metadata or when the piece is not had.
++		void unhave_piece(piece_index_t index) const;
++
+ #if TORRENT_ABI_VERSION == 1
+ 		// This sets the bandwidth priority of this torrent. The priority of a
+ 		// torrent determines how much bandwidth its peers are assigned when
+diff --git a/src/torrent.cpp b/src/torrent.cpp
+index 9c617fa..a790787 100644
+--- a/src/torrent.cpp
++++ b/src/torrent.cpp
+@@ -1290,6 +1290,75 @@ aux::vector<download_priority_t, piece_index_t> file_to_piece_prio(
+ 		if (m_peer_list) m_peer_list->clear();
+ 	}
+ 
++	// bitlumen: unhave_piece -- the inverse of a piece passing its hash, for a
++	// storage that evicts (bitlumen's memory store). The piece is forgotten and
++	// filtered (dont_download): the torrent stays finished until someone raises
++	// the piece's priority again, and set_piece_priority's update_peer_interest
++	// then resumes the download. Follows the resume-data path that un-haves a
++	// partial piece (load_resume_data) and piece_failed's dont-have to peers.
++	void torrent::unhave_piece(piece_index_t const index)
++	{
++		TORRENT_ASSERT(is_single_thread());
++		if (!valid_metadata() || m_abort) return;
++		if (index < piece_index_t(0) || index >= m_torrent_file->end_piece()) return;
++		if (m_state == torrent_status::checking_files
++			|| m_state == torrent_status::checking_resume_data) return;
++		if (!m_seed_mode && !have_piece(index)) return;
++
++		// being in seed mode and missing a piece is not compatible
++		if (m_seed_mode) leave_seed_mode(seed_mode_t::skip_checking);
++		if (!have_piece(index)) return;
++
++		bool const was_finished = is_finished();
++
++		// a full seed has no picker (m_have_all, or maybe_done_flushing dropped
++		// it): build one that starts from "we have all". m_have_all is cleared
++		// first (need_picker asserts a seed has no picker), and the pad bytes
++		// init() gave the first picker are given to this one too.
++		bool const had_all = m_have_all;
++		bool const fresh = !m_picker;
++		set_have_all(false);
++		need_picker();
++		if (fresh)
++		{
++			if (had_all) m_picker->we_have_all();
++			aux::apply_pad_files(m_torrent_file->files()
++				, [&](piece_index_t const piece, int const bytes)
++				{ m_picker->set_pad_bytes(piece, bytes); });
++		}
++		m_picker->we_dont_have(index);
++		// a picker rebuilt from "we have all" has every piece at the default
++		// priority, and a piece a reader once raised keeps its priority: either
++		// way the evicted piece would be fetched again at once
++		m_picker->set_piece_priority(index, dont_download);
++
++		// file_progress asserts on a second "have" of one piece: rebuild it
++		// from the picker (as the resume-data path does)
++		m_file_progress.clear();
++		m_file_progress.init(*m_picker, m_torrent_file->files());
++
++		// no longer a seed (is_seed() is true in the seeding state, and
++		// set_piece_priority ignores a seed), but still finished: the missing
++		// piece is filtered
++		if (m_state == torrent_status::seeding) set_state(torrent_status::finished);
++		update_gauge();
++		update_state_timers();
++
++		for (auto p : m_connections)
++		{
++			TORRENT_INCREMENT(m_iterating_connections);
++			// queued requests for the piece are rejected, and peers that
++			// support lt_donthave are told
++			p->reject_piece(index);
++			p->write_dont_have(index);
++		}
++		// refreshes every peer's interest (the piece is filtered, so finished
++		// does not change here; a later raise resumes the download)
++		update_peer_interest(was_finished);
++		set_need_save_resume(torrent_handle::if_download_progress);
++		state_updated();
++	}
++
+ 	void torrent::need_picker()
+ 	{
+ 		if (m_picker) return;
+diff --git a/src/torrent_handle.cpp b/src/torrent_handle.cpp
+index b94162c..563734b 100644
+--- a/src/torrent_handle.cpp
++++ b/src/torrent_handle.cpp
+@@ -945,6 +945,12 @@ namespace libtorrent {
+ #endif
+ 	}
+ 
++	// bitlumen: unhave_piece
++	void torrent_handle::unhave_piece(piece_index_t index) const
++	{
++		async_call(&torrent::unhave_piece, index);
++	}
++
+ 	void torrent_handle::reset_piece_deadline(piece_index_t index) const
+ 	{
+ #ifndef TORRENT_DISABLE_STREAMING

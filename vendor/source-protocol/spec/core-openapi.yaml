@@ -1,0 +1,581 @@
+openapi: 3.1.0
+info:
+  title: Source Protocol
+  version: 1.0.0
+  description: >
+    Minimal HTTP/JSON protocol for connecting personal media servers (LAN, NAS,
+    or remote HTTPS hosts) to compatible clients.
+servers:
+  - url: "{address}/api/v1"
+    variables:
+      address:
+        default: http://192.168.1.5:8420
+        description: Base origin of the media server.
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+        field:
+          type: string
+        detail:
+          type: string
+        retry_after:
+          type: integer
+          minimum: 1
+        interval:
+          type: integer
+          minimum: 1
+        action_url:
+          type: string
+          format: uri
+    HealthResponse:
+      type: object
+      required: [service, version, contract]
+      properties:
+        service:
+          type: string
+        version:
+          type: string
+        contract:
+          type: string
+          pattern: "^1\\."
+        reach:
+          type: string
+          enum: [home, public]
+        label:
+          type: string
+        library:
+          type: boolean
+        sid:
+          type: boolean
+        cancels:
+          type: boolean
+        tombstones:
+          type: boolean
+    DeviceCodeResponse:
+      type: object
+      required: [device_code, user_code, verification_uri, expires_in, interval]
+      properties:
+        device_code:
+          type: string
+        user_code:
+          type: string
+        verification_uri:
+          type: string
+          format: uri
+        verification_uri_complete:
+          type: string
+          format: uri
+        expires_in:
+          type: integer
+          minimum: 1
+        interval:
+          type: integer
+          minimum: 1
+    DeviceTokenResponse:
+      type: object
+      required: [token]
+      properties:
+        token:
+          type: string
+        sync_token:
+          type: string
+    MeResponse:
+      type: object
+      required: [user, access, token]
+      properties:
+        user:
+          type: object
+          required: [id, label]
+          properties:
+            id:
+              type: string
+            label:
+              type: string
+        access:
+          type: object
+          required: [status]
+          properties:
+            status:
+              type: string
+              enum: [active, pending, expired]
+            expiresAt:
+              type: string
+              format: date-time
+        token:
+          type: string
+    Chapter:
+      type: object
+      required: [startSec, endSec, kind]
+      properties:
+        startSec:
+          type: number
+        endSec:
+          type: number
+        kind:
+          type: string
+          enum: [intro, recap, credits, chapter]
+        title:
+          type: string
+    Subtitle:
+      type: object
+      required: [id, lang, label, url, format]
+      properties:
+        id:
+          type: string
+        lang:
+          type: string
+        label:
+          type: string
+        url:
+          type: string
+          format: uri
+        format:
+          type: string
+          const: vtt
+    Source:
+      type: object
+      properties:
+        id:
+          type: string
+        url:
+          type: string
+          format: uri
+          description: Required unless pending is true.
+        protocol:
+          type: string
+          enum: [mp4, webm, hls]
+        quality:
+          type: integer
+        label:
+          type: string
+        size:
+          type: integer
+        durationSec:
+          type: number
+        container:
+          type: string
+        videoCodec:
+          type: string
+          enum: [h264, hevc, vp9, av1]
+        audio:
+          type: string
+        voices:
+          type: array
+          items:
+            type: string
+        chapters:
+          type: array
+          items:
+            $ref: "#/components/schemas/Chapter"
+        subtitles:
+          type: array
+          items:
+            $ref: "#/components/schemas/Subtitle"
+        storyboardUrl:
+          type: string
+          format: uri
+        mirrors:
+          type: array
+          items:
+            type: string
+            format: uri
+        growing:
+          type: boolean
+        orderedMaster:
+          type: boolean
+        pending:
+          type: boolean
+        variableIngest:
+          type: boolean
+        singleRendition:
+          type: boolean
+        expiresAt:
+          type: string
+          format: date-time
+    ResolveResponse:
+      type: object
+      required: [available]
+      properties:
+        available:
+          type: boolean
+        title:
+          type: string
+        sources:
+          type: array
+          items:
+            $ref: "#/components/schemas/Source"
+        subtitles:
+          type: array
+          items:
+            $ref: "#/components/schemas/Subtitle"
+        availableSeasons:
+          type: array
+          items:
+            type: integer
+    LibraryItem:
+      type: object
+      required: [type, tmdbId, addedAt]
+      properties:
+        type:
+          type: string
+          enum: [movie, tv]
+        tmdbId:
+          type: integer
+        addedAt:
+          type: string
+          format: date-time
+    LibraryResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/LibraryItem"
+paths:
+  /health:
+    get:
+      summary: Server discovery and contract version
+      responses:
+        "200":
+          description: Server metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+  /device/code:
+    post:
+      summary: Start RFC 8628 device linking
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                label:
+                  type: string
+      responses:
+        "200":
+          description: Device code issued
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeviceCodeResponse"
+        "429":
+          description: Too many requests
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /device/token:
+    post:
+      summary: Poll or long-poll for device approval and receive bearer token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [device_code]
+              properties:
+                device_code:
+                  type: string
+                wait:
+                  type: number
+                  minimum: 0
+                  maximum: 25
+      responses:
+        "200":
+          description: Approved
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeviceTokenResponse"
+        "400":
+          description: Pending, slow_down, or expired_token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          description: Too many invalid attempts
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /device/revoke:
+    post:
+      summary: Revoke the caller's own device token
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Token revoked
+        "204":
+          description: Token revoked
+        "401":
+          description: Invalid or revoked token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /device/claim:
+    post:
+      summary: Claim a per-device token using a sync token
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                label:
+                  type: string
+                device_key:
+                  type: string
+      responses:
+        "200":
+          description: Token issued
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [token]
+                properties:
+                  token:
+                    type: string
+        "401":
+          description: Invalid or revoked sync token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /me:
+    get:
+      summary: Check token validity and access state
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: wait
+          in: query
+          schema:
+            type: integer
+        - name: seen
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Active token metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MeResponse"
+        "401":
+          description: Invalid or revoked token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /resolve:
+    get:
+      summary: Resolve playable sources and subtitles for a TMDB work
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: tmdb_id
+          in: query
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+        - name: type
+          in: query
+          schema:
+            type: string
+            enum: [movie, tv]
+            default: movie
+        - name: season
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+        - name: episode
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+        - name: title
+          in: query
+          schema:
+            type: string
+        - name: original_title
+          in: query
+          schema:
+            type: string
+        - name: alias
+          in: query
+          schema:
+            type: array
+            items:
+              type: string
+        - name: year
+          in: query
+          schema:
+            type: integer
+        - name: absolute_episode
+          in: query
+          schema:
+            type: integer
+        - name: episode_title
+          in: query
+          schema:
+            type: array
+            items:
+              type: string
+        - name: runtime
+          in: query
+          schema:
+            type: integer
+        - name: intent
+          in: query
+          schema:
+            type: string
+            enum: [probe, open, play]
+        - name: ui_lang
+          in: query
+          schema:
+            type: string
+        - name: bw
+          in: query
+          schema:
+            type: integer
+        - name: source_id
+          in: query
+          schema:
+            type: string
+        - name: decoder_video
+          in: query
+          schema:
+            type: string
+        - name: decoder_audio
+          in: query
+          schema:
+            type: string
+        - name: decoder_direct
+          in: query
+          schema:
+            type: string
+        - name: decoder_one_family
+          in: query
+          schema:
+            type: string
+            enum: ["1"]
+        - name: decoder_no_hevc_open_gop
+          in: query
+          schema:
+            type: string
+            enum: ["1"]
+        - name: decoder_no_direct_audio_switch
+          in: query
+          schema:
+            type: string
+            enum: ["1"]
+      responses:
+        "200":
+          description: Resolve result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResolveResponse"
+        "400":
+          description: Malformed query
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: Invalid or revoked token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: Device not permitted or owner action required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: Title not available
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResolveResponse"
+  /library:
+    get:
+      summary: List identified titles newest-first (optional)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 20
+            maximum: 100
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            default: 0
+            minimum: 0
+      responses:
+        "200":
+          description: Library items
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LibraryResponse"
+        "401":
+          description: Invalid or revoked token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: Library listing not supported
+  /diag/download:
+    get:
+      summary: Bandwidth measurement stream (optional)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: bytes
+          in: query
+          schema:
+            type: integer
+            default: 20971520
+            maximum: 209715200
+      responses:
+        "200":
+          description: Random binary stream
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "404":
+          description: Diagnostic route not supported

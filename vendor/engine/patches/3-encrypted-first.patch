@@ -1,0 +1,18 @@
+diff --git a/src/torrent_peer.cpp b/src/torrent_peer.cpp
+index 0f0c93e..cf232f4 100644
+--- a/src/torrent_peer.cpp
++++ b/src/torrent_peer.cpp
+@@ -172,7 +172,12 @@ namespace libtorrent {
+ 		// prefer opening non-encrypted
+ 		// connections. If it fails, we'll
+ 		// retry with encryption
+-		, pe_support(false)
++		// bitlumen: encrypted first — a plaintext attempt a peer refuses is
++		// retried encrypted only after min_reconnect_time (60 s), while a
++		// refused encrypted attempt falls back to plaintext at once
++		// (fast_reconnect in bt_peer_connection::on_connected). Seeds that
++		// require encryption cost a minute before metadata otherwise.
++		, pe_support(true)
+ #endif
+ 		, is_v6_addr(false)
+ #if TORRENT_USE_I2P

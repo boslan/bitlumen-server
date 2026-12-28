@@ -1,0 +1,64 @@
+diff --git a/include/libtorrent/torrent.hpp b/include/libtorrent/torrent.hpp
+index a7e7d93..bebb7c8 100644
+--- a/include/libtorrent/torrent.hpp
++++ b/include/libtorrent/torrent.hpp
+@@ -1525,6 +1525,11 @@ namespace libtorrent {
+ 		// is true)
+ 		typed_bitfield<piece_index_t> m_verified;
+ 
++		// bitlumen: evicted hashes. The pieces unhave_piece took away whose block
++		// hashes, still in the merkle tree, are those of bytes that passed v1.
++		// A newer hash result overwrites them and clears the bit.
++		typed_bitfield<piece_index_t> m_unhad;
++
+ 		// this means there is an outstanding, async, operation
+ 		// to verify each piece that has a 1
+ 		typed_bitfield<piece_index_t> m_verifying;
+diff --git a/src/torrent.cpp b/src/torrent.cpp
+index 1e2a581..78a76f0 100644
+--- a/src/torrent.cpp
++++ b/src/torrent.cpp
+@@ -1334,6 +1334,9 @@ aux::vector<download_priority_t, piece_index_t> file_to_piece_prio(
+ 				{ m_picker->set_pad_bytes(piece, bytes); });
+ 		}
+ 		m_picker->we_dont_have(index);
++		// bitlumen: evicted hashes. See add_hashes.
++		if (m_unhad.empty()) m_unhad.resize(m_torrent_file->num_pieces(), false);
++		m_unhad.set_bit(index);
+ 		// a picker rebuilt from "we have all" has every piece at the default
+ 		// priority, and a piece a reader once raised keeps its priority: either
+ 		// way the evicted piece would be fetched again at once
+@@ -4286,6 +4289,8 @@ namespace {
+ 			if (!block_hashes.empty())
+ 			{
+ 				TORRENT_ASSERT(torrent_file().info_hashes().has_v2());
++				// bitlumen: evicted hashes. These replace the kept block hashes.
++				if (!m_unhad.empty()) m_unhad.clear_bit(piece);
+ 				v2_passed = on_blocks_hashed(piece, block_hashes);
+ 			}
+ 		}
+@@ -7187,9 +7192,13 @@ namespace {
+ 		need_hash_picker();
+ 		if (!m_hash_picker) return true;
+ 		add_hashes_result const result = m_hash_picker->add_hashes(req, hashes);
++		// bitlumen: evicted hashes. The kept block hashes of an evicted piece are
++		// those of bytes that passed v1, so it answers as a had piece does.
++		auto const unhad = [this](piece_index_t const p)
++		{ return !m_unhad.empty() && m_unhad.get_bit(p); };
+ 		for (auto& p : result.hash_failed)
+ 		{
+-			if (torrent_file().info_hashes().has_v1() && have_piece(p.first))
++			if (torrent_file().info_hashes().has_v1() && (have_piece(p.first) || unhad(p.first)))
+ 			{
+ 				handle_inconsistent_hashes(p.first);
+ 				return result.valid;
+@@ -7206,6 +7215,9 @@ namespace {
+ 		{
+ 			if (torrent_file().info_hashes().has_v1() && !have_piece(p))
+ 			{
++				// Proven good and not had: upstream can only mean v1 failed these
++				// bytes, but this piece passed v1 and was evicted since.
++				if (unhad(p)) continue;
+ 				handle_inconsistent_hashes(p);
+ 				return result.valid;
+ 			}

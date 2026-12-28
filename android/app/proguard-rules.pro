@@ -1,0 +1,2 @@
+-keep class org.bitlumen.server.EngineBridge { *; }
+-dontwarn com.google.zxing.**
